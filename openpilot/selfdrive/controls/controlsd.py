@@ -30,6 +30,36 @@ LaneChangeDirection = log.LaneChangeDirection
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
+STOCK_RESUME_MIN_D_REL = 7.5  # m (~25 ft)
+STOCK_RESUME_MIN_V_LEAD = 1.5  # m/s (~3.4 mph)
+STOCK_RESUME_DEBOUNCE_FRAMES = int(0.4 / DT_CTRL)
+
+
+class StockResumeGate:
+  """Gate stock-MRCC standstill auto-resume on Mazda so small lead creeps do not trigger RES."""
+
+  def __init__(self, min_d_rel: float = STOCK_RESUME_MIN_D_REL,
+               min_v_lead: float = STOCK_RESUME_MIN_V_LEAD,
+               debounce_frames: int = STOCK_RESUME_DEBOUNCE_FRAMES) -> None:
+    self.min_d_rel = min_d_rel
+    self.min_v_lead = min_v_lead
+    self.debounce_frames = debounce_frames
+    self.ready_frames = 0
+
+  def update(self, want_resume: bool, lead_valid: bool, lead_status: bool, d_rel: float, v_lead: float) -> bool:
+    if not want_resume:
+      self.ready_frames = 0
+      return False
+
+    lead_clear = (not lead_valid or not lead_status or
+                  (d_rel >= self.min_d_rel and v_lead >= self.min_v_lead))
+    if lead_clear:
+      self.ready_frames += 1
+    else:
+      self.ready_frames = 0
+
+    return self.ready_frames >= self.debounce_frames
+
 
 class Controls(ControlsExt):
   def __init__(self) -> None:
@@ -52,6 +82,7 @@ class Controls(ControlsExt):
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.stock_resume_gate = StockResumeGate()
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -180,7 +211,14 @@ class Controls(ControlsExt):
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
-    CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
+    want_resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
+    if self.CP.brand == "mazda" and not self.CP.openpilotLongitudinalControl:
+      lead = self.sm['radarState'].leadOne
+      CC.cruiseControl.resume = self.stock_resume_gate.update(
+        want_resume, self.sm.valid['radarState'], lead.status, lead.dRel, lead.vLead
+      )
+    else:
+      CC.cruiseControl.resume = want_resume
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
